@@ -12,6 +12,9 @@ html,body{height:100%;overflow:hidden;background:#1a1a2e;display:flex;align-item
 canvas{display:block;width:100%;height:100%;image-rendering:auto}
 .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,.55);backdrop-filter:blur(8px);z-index:10;opacity:1;transition:opacity .4s}
 .overlay.hidden{opacity:0;pointer-events:none}
+#resultScreen{transition:transform 0.8s cubic-bezier(0.22,1,0.36,1), opacity 0.3s;transform:translateY(100%);opacity:1}
+#resultScreen.hidden{transform:translateY(100%);opacity:0;pointer-events:none}
+#resultScreen.visible{transform:translateY(0);opacity:1;pointer-events:auto}
 .overlay h1{font-size:28px;color:#7fff7f;text-shadow:0 0 20px rgba(0,255,100,.4);margin-bottom:6px;letter-spacing:1px}
 .overlay .sub{color:#cde;font-size:14px;margin-bottom:18px;opacity:.8}
 .btn{background:linear-gradient(135deg,#00c853,#00e676);color:#1a1a2e;border:none;padding:12px 32px;border-radius:30px;font-size:16px;font-weight:700;cursor:pointer;letter-spacing:.5px;transition:transform .15s,box-shadow .15s;box-shadow:0 4px 20px rgba(0,200,100,.3)}
@@ -203,6 +206,7 @@ let nextMonsterScore, nextTrampolineScore;
 let stunned = false, stunnedTime = 0;
 let suckedIn = false, suckedInTime = 0, suckedInHole = null;
 let projectiles = [], shooting = false, shootTimer = 0;
+let opProjectiles = []; // opponent's projectiles displayed on our screen
 let backflipAngle = 0, backflipping = false;
 let keys = { l:false, r:false };
 let particles = [];
@@ -243,7 +247,7 @@ function makePlatSeeded(x, y, type) {
 
 function init() {
   player = { x:W/2-PLAYER_W/2, y:H-140, w:PLAYER_W, h:PLAYER_H, vx:0, vy:0, facing:1, squash:1 };
-  platforms=[]; particles=[]; monsters=[]; holes=[]; projectiles=[];
+  platforms=[]; particles=[]; monsters=[]; holes=[]; projectiles=[]; opProjectiles=[];
   score=0; cameraY=0; dead=false;
   suckedIn=false; suckedInTime=0; suckedInHole=null;
   screenShake=0; nextMonsterScore=MONSTER_START_SCORE;
@@ -263,8 +267,7 @@ function init() {
     if(i > 2) {
       const r = sRand();
       if(r < .08) type = PT.SPRING;
-      else if(r < .20) type = PT.FRAGILE;
-      else if(r < .35) type = PT.MOVING;
+      else if(r < .30) type = PT.MOVING;
     }
     platforms.push(makePlatSeeded(px, cy, type));
   }
@@ -377,10 +380,7 @@ function update(dt) {
       const onX = (player.x+player.w-8 > p.x) && (player.x+8 < p.x+p.w);
       const onY = feet >= p.y && feet <= p.y+p.h+player.vy*t+4;
       if(onX && onY) {
-        if(p.type === PT.FRAGILE) {
-          p.broken=true; player.vy=JUMP_VEL*0.85;
-          spawnParticles(p.x+p.w/2,p.y,'#e57373',8); screenShake=4; playJump();
-        } else if(p.type === PT.SPRING) {
+        if(p.type === PT.SPRING) {
           player.vy=SUPER_JUMP; p.springAnim=1;
           spawnParticles(p.x+p.w/2,p.y,'#ffb74d',10); playJump();
         } else {
@@ -410,6 +410,20 @@ function update(dt) {
     }
   }
   if(shooting){shootTimer+=t;if(shootTimer>12)shooting=false;}
+
+  // Opponent projectiles update (can also kill monsters)
+  for(let i=opProjectiles.length-1;i>=0;i--){
+    const pr=opProjectiles[i]; pr.x+=pr.vx*t; pr.y+=pr.vy*t;
+    if(pr.y<-20||pr.x<-20||pr.x>W+20){opProjectiles.splice(i,1);continue;}
+    for(let j=monsters.length-1;j>=0;j--){
+      const m=monsters[j]; if(!m.alive) continue;
+      const monY=m.y+(m.floatY||0);
+      if(pr.x+pr.w>m.x&&pr.x<m.x+m.w&&pr.y<monY+m.h&&pr.y+pr.h>monY){
+        m.alive=false;opProjectiles.splice(i,1);
+        spawnParticles(m.x+m.w/2,monY,'#42a5f5',12);screenShake=3;stopMonsterSound();break;
+      }
+    }
+  }
 
   // Monsters
   for(let i=monsters.length-1;i>=0;i--){
@@ -453,8 +467,7 @@ function update(dt) {
     const diff=Math.min(score/3000,1);
     const r=sRand();
     if(r<.05+diff*.05) type=PT.SPRING;
-    else if(r<.15+diff*.12) type=PT.FRAGILE;
-    else if(r<.30+diff*.08) type=PT.MOVING;
+    else if(r<.25+diff*.08) type=PT.MOVING;
     platforms.push(makePlatSeeded(nx,ny,type));
   }
 
@@ -474,12 +487,8 @@ function spawnParticles(x,y,color,count=6){for(let i=0;i<count;i++)particles.pus
 function onDeath() {
   dead = true; running = false; myDead = true;
   sendData({ type:'dead', score: Math.floor(score) });
-  // If opponent already dead, show results immediately
-  if(opponentDead) showResults();
-  // Otherwise wait for opponent to die or show "waiting for opponent"
-  else {
-    // Keep rendering so player sees the frozen state
-  }
+  // Show results immediately
+  showResults();
 }
 
 // ══════════════════════════════════════════
@@ -512,9 +521,11 @@ function render() {
   for(const p of particles){ctx.globalAlpha=p.life;ctx.fillStyle=p.color;ctx.beginPath();ctx.arc(p.x,p.y,p.size,0,Math.PI*2);ctx.fill();}
   ctx.globalAlpha=1;
 
-  // Projectiles
+  // Projectiles (mine = orange, opponent = blue)
   ctx.fillStyle='#ff5722';
   for(const pr of projectiles){ctx.beginPath();ctx.ellipse(pr.x+pr.w/2,pr.y+pr.h/2,pr.w/2,pr.h/2,0,0,Math.PI*2);ctx.fill();}
+  ctx.fillStyle='#42a5f5';
+  for(const pr of opProjectiles){ctx.beginPath();ctx.ellipse(pr.x+pr.w/2,pr.y+pr.h/2,pr.w/2,pr.h/2,0,0,Math.PI*2);ctx.fill();}
 
   // Holes
   for(const h of holes){if(holeImg.complete&&holeImg.naturalWidth)ctx.drawImage(holeImg,h.x,h.y,h.w,h.h);else{ctx.fillStyle='#111';ctx.beginPath();ctx.ellipse(h.x+h.w/2,h.y+h.h/2,h.w/2,h.h/2,0,0,Math.PI*2);ctx.fill();}}
@@ -522,23 +533,17 @@ function render() {
   // Monsters
   for(const m of monsters){if(!m.alive)continue;const my=m.y+(m.floatY||0);if(monsterImg.complete&&monsterImg.naturalWidth)ctx.drawImage(monsterImg,m.x,my,m.w,m.h);else{ctx.fillStyle='#42a5f5';ctx.fillRect(m.x,my,m.w,m.h);}}
 
-  // Opponent ghost (semi-transparent, camera-relative)
+  // Opponent (fully visible, camera-relative)
   if(matchActive && opponentData && !opponentData.dead) {
     const ox = opponentData.x;
-    // Convert opponent's screen Y to our screen Y using cameraY difference
     const cameraDiff = opponentData.cameraY - cameraY;
     const drawY = opponentData.y - cameraDiff;
     const drawX = ox;
     const ocx = drawX + PLAYER_W/2;
     const ocy = drawY + PLAYER_H/2;
-
-    // Check if opponent is on screen
     const onScreen = drawY > -PLAYER_H && drawY < H + PLAYER_H;
 
     if(onScreen && playerImg.complete && playerImg.naturalWidth) {
-      // Draw opponent ghost
-      ctx.save();
-      ctx.globalAlpha = 0.4;
       ctx.save();
       ctx.translate(ocx, ocy);
       if(opponentData.backflipping) ctx.rotate(-opponentData.backflipAngle);
@@ -551,19 +556,15 @@ function render() {
       }
       ctx.restore();
       // Opponent pseudo
-      ctx.globalAlpha = 0.6;
       ctx.fillStyle = '#42a5f5';
       ctx.font = 'bold 11px sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(opPseudo, ocx, drawY - 8);
-      ctx.restore();
     } else {
-      // Draw arrow indicator
+      // Arrow indicator
       ctx.save();
-      ctx.globalAlpha = 0.8;
       const arrowX = Math.max(20, Math.min(W - 20, ocx));
       if(drawY <= -PLAYER_H) {
-        // Opponent is ABOVE us (higher score) — arrow at top
         const arrowY = 36;
         ctx.fillStyle = '#42a5f5';
         ctx.beginPath();
@@ -572,13 +573,10 @@ function render() {
         ctx.lineTo(arrowX + 10, arrowY + 4);
         ctx.closePath();
         ctx.fill();
-        // Pseudo near arrow
-        ctx.fillStyle = '#42a5f5';
         ctx.font = 'bold 10px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(opPseudo, arrowX, arrowY + 18);
       } else {
-        // Opponent is BELOW us (lower score) — arrow at bottom
         const arrowY = H - 20;
         ctx.fillStyle = '#42a5f5';
         ctx.beginPath();
@@ -587,7 +585,6 @@ function render() {
         ctx.lineTo(arrowX + 10, arrowY - 4);
         ctx.closePath();
         ctx.fill();
-        ctx.fillStyle = '#42a5f5';
         ctx.font = 'bold 10px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(opPseudo, arrowX, arrowY - 10);
@@ -680,10 +677,19 @@ function onData(data) {
     opponentDead = true;
     opponentData.dead = true;
     opponentData.score = data.score;
-    if(myDead) showResults();
+    if(!myDead) {
+      // We're still alive, we win! Show results
+      showResults();
+    }
   }
   else if(data.type === 'pseudo') {
     opPseudo = data.pseudo;
+  }
+  else if(data.type === 'shoot') {
+    // Opponent fired — convert to our camera space
+    const camDiff = data.camY - cameraY;
+    opProjectiles.push({ x:data.sx, y:data.sy - camDiff, w:6, h:10, vx:data.vx, vy:data.vy });
+    playShootSound();
   }
   else if(data.type === 'ready') {
     // Both sides confirmed connection — host can now send seed
@@ -705,7 +711,9 @@ function onData(data) {
 
 function showScreen(id) {
   ['lobbyScreen','waitingScreen','getReadyScreen','goScreen','resultScreen'].forEach(s => {
-    document.getElementById(s).classList.add('hidden');
+    const el = document.getElementById(s);
+    el.classList.add('hidden');
+    el.classList.remove('visible');
   });
   if(id) document.getElementById(id).classList.remove('hidden');
 }
@@ -862,7 +870,8 @@ function showResults() {
   matchActive = false;
   const myScore = Math.floor(score);
   const opScore = Math.floor(opponentData.score);
-  const won = myScore >= opScore;
+  // If opponent hasn't died yet, we lost — opponent score is at least ours
+  const won = myDead && !opponentDead ? false : (opponentDead && !myDead ? true : myScore >= opScore);
 
   const titleEl = document.getElementById('resultTitle');
   titleEl.textContent = won ? 'Vous gagnez !' : 'Vous avez perdu !';
@@ -873,7 +882,14 @@ function showResults() {
   document.getElementById('resultOpName').textContent = opPseudo;
   document.getElementById('resultOpScore').textContent = opScore;
 
-  showScreen('resultScreen');
+  // Slide-up animation
+  const rs = document.getElementById('resultScreen');
+  // Hide all other overlays
+  ['lobbyScreen','waitingScreen','getReadyScreen','goScreen'].forEach(s => document.getElementById(s).classList.add('hidden'));
+  rs.classList.remove('hidden');
+  // Force reflow then add visible class for animation
+  rs.offsetHeight;
+  rs.classList.add('visible');
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -909,6 +925,8 @@ function fireProjectile(targetX,targetY) {
   shooting=true;shootTimer=0;
   if(dx<-0.1)player.facing=-1;else if(dx>0.1)player.facing=1;
   playShootSound();
+  // Send shoot to opponent
+  sendData({ type:'shoot', sx:startX-3, sy:startY-4, vx:dx*14, vy:dy*14, camY:cameraY });
 }
 
 // ══════════════════════════════════════════
