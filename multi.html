@@ -293,10 +293,23 @@ function update(dt) {
     return;
   }
 
-  // Input
-  if(keys.l) { player.vx = -MOVE_SPEED; player.facing = -1; }
-  else if(keys.r) { player.vx = MOVE_SPEED; player.facing = 1; }
-  else player.vx *= 0.75;
+  // Input - Gyroscope OR keyboard/touch
+  if(gyroEnabled && isMobile) {
+    const deadZone = 2.5, maxTilt = 18;
+    let tilt = Math.max(-maxTilt, Math.min(maxTilt, gyroGamma));
+    if(Math.abs(tilt) < deadZone) tilt = 0;
+    else tilt = (tilt - Math.sign(tilt)*deadZone) / (maxTilt - deadZone);
+    tilt = Math.sign(tilt) * Math.pow(Math.abs(tilt), 1.1);
+    tilt = Math.max(-1, Math.min(1, tilt));
+    const targetVx = tilt * MOVE_SPEED * 1.8;
+    player.vx += (targetVx - player.vx) * 0.35;
+    if(tilt < -0.2) player.facing = -1;
+    else if(tilt > 0.2) player.facing = 1;
+  } else {
+    if(keys.l) { player.vx = -MOVE_SPEED; player.facing = -1; }
+    else if(keys.r) { player.vx = MOVE_SPEED; player.facing = 1; }
+    else player.vx *= 0.75;
+  }
 
   player.x += player.vx * t;
   if(player.x + player.w < 0) player.x = W;
@@ -327,8 +340,10 @@ function update(dt) {
     score += dy * 0.3;
     hud.textContent = Math.floor(score);
 
-    // Spawn monster or hole (seeded)
+    // Spawn monster or hole (altitude-based seed for sync)
     if(score >= nextMonsterScore) {
+      const monSeed = gameSeed + Math.floor(score * 13.7);
+      seedRandom(monSeed);
       if(sRand() < 0.5) {
         const my = -MONSTER_H - sRandI(40, 120);
         let mx = sRandI(30, W - MONSTER_W - 30);
@@ -341,11 +356,6 @@ function update(dt) {
       const progress = Math.min((score - MONSTER_START_SCORE) / MONSTER_RAMP_SCORE, 1);
       const interval = MONSTER_INTERVAL_MAX - (MONSTER_INTERVAL_MAX - MONSTER_INTERVAL_MIN) * progress;
       nextMonsterScore += interval;
-    }
-    if(score >= nextTrampolineScore) {
-      const cands = platforms.filter(p => p.type === PT.NORMAL && !p.hasTrampoline && p.y < H*0.5);
-      if(cands.length > 0) cands[sRandI(0, cands.length-1)].hasTrampoline = true;
-      nextTrampolineScore += sRandI(TRAMPOLINE_INTERVAL_MIN, TRAMPOLINE_INTERVAL_MAX);
     }
   }
 
@@ -456,11 +466,14 @@ function update(dt) {
     }
   }
 
-  // New platforms (seeded)
+  // New platforms (altitude-based deterministic generation)
   for(let i=platforms.length-1;i>=0;i--) if(platforms[i].y>H+60) platforms.splice(i,1);
   while(platforms.length < PLAT_COUNT) {
     let highY=Infinity; for(const p of platforms) if(p.y<highY) highY=p.y;
     if(!isFinite(highY)) highY=player.y-50;
+    // Use altitude-based seed for each new platform so both players get the same result
+    const altSeed = gameSeed + Math.floor(Math.abs(highY + cameraY) * 7.3);
+    seedRandom(altSeed);
     const ny=highY-sRandI(GAP_MIN,GAP_MAX);
     const nx=sRandI(10,W-PLAT_W_MAX-10);
     let type=PT.NORMAL;
@@ -468,7 +481,10 @@ function update(dt) {
     const r=sRand();
     if(r<.05+diff*.05) type=PT.SPRING;
     else if(r<.25+diff*.08) type=PT.MOVING;
-    platforms.push(makePlatSeeded(nx,ny,type));
+    const plat = makePlatSeeded(nx,ny,type);
+    // Deterministic trampoline placement
+    if(type===PT.NORMAL && sRand() < 0.07) plat.hasTrampoline = true;
+    platforms.push(plat);
   }
 
   // Particles
@@ -851,6 +867,8 @@ async function startCountdown() {
 }
 
 function startMatch() {
+  initAudio();
+  tryEnableGyro();
   seedRandom(gameSeed);
   matchActive = true;
   opponentDead = false;
@@ -913,6 +931,106 @@ canvas.addEventListener('mousedown', e => {
   const my=(e.clientY-rect.top)*(H/rect.height);
   fireProjectile(mx,my);
 });
+
+// ── Mobile controls ──
+let isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+let gyroEnabled = false;
+let gyroGamma = 0;
+let gyroRequested = false;
+let moveTouchId = null;
+
+function tryEnableGyro() {
+  if(gyroRequested || !isMobile) return;
+  gyroRequested = true;
+  if(typeof DeviceOrientationEvent !== 'undefined' &&
+     typeof DeviceOrientationEvent.requestPermission === 'function') {
+    DeviceOrientationEvent.requestPermission().then(r => {
+      if(r === 'granted') listenSensors();
+    }).catch(()=>{});
+    return;
+  }
+  listenSensors();
+}
+
+function listenSensors() {
+  let source = '';
+  window.addEventListener('deviceorientation', e => {
+    if(e.gamma === null) return;
+    gyroEnabled = true; source = 'orientation';
+    const orient = screen.orientation ? screen.orientation.angle : (window.orientation || 0);
+    if(orient === 90) gyroGamma = -e.beta;
+    else if(orient === -90 || orient === 270) gyroGamma = e.beta;
+    else gyroGamma = e.gamma;
+  });
+  setTimeout(() => {
+    if(source) return;
+    try {
+      if('Accelerometer' in window) {
+        const accel = new Accelerometer({frequency: 30});
+        accel.addEventListener('reading', () => {
+          if(source === 'orientation') return;
+          gyroEnabled = true; source = 'accel';
+          gyroGamma = (accel.x / 9.8) * 45;
+        });
+        accel.start();
+      }
+    } catch(e) {}
+  }, 500);
+  setTimeout(() => {
+    if(source) return;
+    window.addEventListener('devicemotion', e => {
+      if(source === 'orientation' || source === 'accel') return;
+      const acc = e.accelerationIncludingGravity;
+      if(!acc || acc.x === null) return;
+      gyroEnabled = true; source = 'motion';
+      gyroGamma = -(acc.x / 9.8) * 45;
+    });
+  }, 1500);
+}
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  initAudio();
+  tryEnableGyro();
+  if(!running||stunned||suckedIn||dead) return;
+
+  if(isMobile && gyroEnabled) {
+    // Gyro mode: all touches = shoot
+    for(let i=0;i<e.changedTouches.length;i++){
+      const t=e.changedTouches[i];
+      const rect=canvas.getBoundingClientRect();
+      const tx=(t.clientX-rect.left)*(W/rect.width);
+      const ty=(t.clientY-rect.top)*(H/rect.height);
+      fireProjectile(tx,ty);
+    }
+    return;
+  }
+
+  if(isMobile && !gyroEnabled) {
+    // No gyro: left 30%=move left, right 30%=move right, center=shoot
+    for(let i=0;i<e.changedTouches.length;i++){
+      const t=e.changedTouches[i];
+      const rect=canvas.getBoundingClientRect();
+      const relX=(t.clientX-rect.left)/rect.width;
+      if(relX<0.30){moveTouchId=t.identifier;keys.l=true;keys.r=false;}
+      else if(relX>0.70){moveTouchId=t.identifier;keys.r=true;keys.l=false;}
+      else{const tx=(t.clientX-rect.left)*(W/rect.width);const ty=(t.clientY-rect.top)*(H/rect.height);fireProjectile(tx,ty);}
+    }
+    return;
+  }
+}, {passive:false});
+
+canvas.addEventListener('touchend', e => {
+  for(let i=0;i<e.changedTouches.length;i++){
+    if(e.changedTouches[i].identifier===moveTouchId){moveTouchId=null;keys.l=false;keys.r=false;}
+  }
+}, {passive:false});
+
+canvas.addEventListener('touchcancel', e => {
+  moveTouchId=null;keys.l=false;keys.r=false;
+}, {passive:false});
+
+if(isMobile) { try { tryEnableGyro(); } catch(e) {} }
 
 function fireProjectile(targetX,targetY) {
   const startX=player.x+player.w/2, startY=player.y;
