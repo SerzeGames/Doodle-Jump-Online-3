@@ -653,13 +653,16 @@ function loop(ts) {
 }
 
 // ══════════════════════════════════════════
-// NETWORKING (PeerJS)
+// NETWORKING (PeerJS) - Robust matchmaking
 // ══════════════════════════════════════════
-const LOBBY_PREFIX = 'doodlejump-mp-lobby-';
+const LOBBY_PREFIX = 'doodlejump3-';
+const NUM_ROOMS = 10; // try rooms 0-9
 
 function sendData(data) {
   if(conn && conn.open) { try { conn.send(data); } catch(e){} }
 }
+
+let connected = false;
 
 function onData(data) {
   if(data.type === 'pos') {
@@ -682,12 +685,19 @@ function onData(data) {
   else if(data.type === 'pseudo') {
     opPseudo = data.pseudo;
   }
+  else if(data.type === 'ready') {
+    // Both sides confirmed connection — host can now send seed
+    if(isHost) {
+      gameSeed = Date.now();
+      sendData({ type: 'seed', seed: gameSeed });
+      startCountdown();
+    }
+  }
   else if(data.type === 'seed') {
     gameSeed = data.seed;
     startCountdown();
   }
   else if(data.type === 'restart') {
-    // Opponent wants rematch
     gameSeed = data.seed;
     startCountdown();
   }
@@ -704,116 +714,123 @@ function startSearch() {
   initAudio();
   myPseudo = document.getElementById('pseudoInput').value.trim() || 'Joueur';
   document.getElementById('lobbyStatus').textContent = 'Connexion...';
+  document.getElementById('btnSearch').disabled = true;
+  connected = false;
+  showScreen('waitingScreen');
+  tryMatchmaking();
+}
 
-  // Create peer with random ID
-  const myId = LOBBY_PREFIX + Math.random().toString(36).substr(2, 8);
+function tryMatchmaking() {
+  // Strategy: try to JOIN each room 0..NUM_ROOMS-1 in parallel.
+  // If none respond in 4 seconds, HOST a random room and wait.
+  // This ensures: first player hosts, second player joins.
+
+  const myId = LOBBY_PREFIX + 'p-' + Math.random().toString(36).substr(2, 8);
   peer = new Peer(myId);
-
-  peer.on('open', () => {
-    document.getElementById('lobbyStatus').textContent = 'Recherche d\'un adversaire...';
-    showScreen('waitingScreen');
-
-    // Try to connect to existing lobbies by polling random IDs
-    // Also listen for incoming connections
-    peer.on('connection', (c) => {
-      if(conn) return; // already connected
-      conn = c;
-      isHost = true;
-      setupConnection();
-    });
-
-    // Broadcast availability by listing on lobby channel
-    // We use a simple approach: try connecting to a shared known room
-    tryFindOpponent();
-  });
 
   peer.on('error', (err) => {
     console.warn('Peer error:', err);
-    if(err.type === 'peer-unavailable') return; // normal when probing
-    document.getElementById('lobbyStatus').textContent = 'Erreur: ' + err.type;
+    if(err.type === 'peer-unavailable') return; // expected when probing rooms
+  });
+
+  peer.on('open', () => {
+    console.log('My peer ID:', peer.id);
+    // Phase 1: Try to join existing rooms
+    let joined = false;
+    let attempts = 0;
+
+    for(let i = 0; i < NUM_ROOMS; i++) {
+      const roomId = LOBBY_PREFIX + 'room-' + i;
+      const c = peer.connect(roomId, { reliable: true });
+
+      c.on('open', () => {
+        if(joined || connected) { try{c.close();}catch(e){} return; }
+        joined = true;
+        connected = true;
+        conn = c;
+        isHost = false;
+        console.log('Joined room:', roomId);
+        onConnected();
+      });
+
+      c.on('error', () => { /* ignore, room doesn't exist */ });
+
+      // Close failed connections after timeout
+      setTimeout(() => {
+        if(!joined && c.open) { try{c.close();}catch(e){} }
+      }, 3500);
+    }
+
+    // Phase 2: If no room found after 4s, become host
+    setTimeout(() => {
+      if(joined || connected) return;
+      becomeHost();
+    }, 4000);
   });
 }
 
-// Simple matchmaking: use a known lobby peer ID pattern
-// Host creates a "room" peer, joiner connects to it
-let searchInterval = null;
-let roomPeer = null;
+function becomeHost() {
+  if(connected) return;
+  // Pick a random room ID to host
+  const roomIndex = Math.floor(Math.random() * NUM_ROOMS);
+  const roomId = LOBBY_PREFIX + 'room-' + roomIndex;
 
-function tryFindOpponent() {
-  // Strategy: Try to connect to a shared room name. If it exists, we're the joiner.
-  // If it doesn't exist (timeout), we become the room host.
-  const roomId = LOBBY_PREFIX + 'room';
+  // Destroy old peer, create one with the room ID
+  peer.destroy();
+  peer = new Peer(roomId);
 
-  // Try to join an existing room
-  const testConn = peer.connect(roomId, { reliable: true });
+  peer.on('open', () => {
+    console.log('Hosting room:', roomId);
+  });
 
-  let connected = false;
-  testConn.on('open', () => {
+  peer.on('connection', (c) => {
+    if(connected) { try{c.close();}catch(e){} return; }
     connected = true;
-    conn = testConn;
-    isHost = false;
-    setupConnection();
+    conn = c;
+    isHost = true;
+    console.log('Player joined my room');
+
+    conn.on('open', () => {
+      onConnected();
+    });
+    // Sometimes 'open' already fired before we listen
+    if(conn.open) onConnected();
   });
 
-  // If connection fails after 3s, become the room host
-  setTimeout(() => {
-    if(connected) return;
-    try { testConn.close(); } catch(e){}
-    // Destroy current peer and become the room
-    peer.destroy();
-    roomPeer = new Peer(roomId);
-    roomPeer.on('open', () => {
-      // We are the room host, wait for joiner
-    });
-    roomPeer.on('connection', (c) => {
-      conn = c;
-      isHost = true;
-      peer = roomPeer; // use room peer
-      setupConnection();
-    });
-    roomPeer.on('error', (err) => {
-      // Room ID might be taken (stale), retry with delay
-      if(err.type === 'unavailable-id') {
-        setTimeout(() => {
-          roomPeer.destroy();
-          // Recreate our own peer and retry
-          peer = new Peer(LOBBY_PREFIX + Math.random().toString(36).substr(2, 8));
-          peer.on('open', () => {
-            peer.on('connection', (c) => {
-              if(conn) return;
-              conn = c;
-              isHost = true;
-              setupConnection();
-            });
-            setTimeout(tryFindOpponent, 2000);
-          });
-        }, 1000);
-      }
-    });
-  }, 3000);
+  peer.on('error', (err) => {
+    console.warn('Host error:', err);
+    if(err.type === 'unavailable-id') {
+      // Room taken by stale peer, try another
+      setTimeout(() => {
+        if(connected) return;
+        peer.destroy();
+        becomeHost();
+      }, 1500);
+    }
+  });
 }
 
-function setupConnection() {
+function onConnected() {
+  console.log('Connected! isHost:', isHost);
   conn.on('data', onData);
   conn.on('close', () => {
     if(matchActive && !myDead) {
       opponentDead = true;
       opponentData.dead = true;
-      if(myDead) showResults();
-      else { /* opponent disconnected, you win when you die or show result now */ showResults(); }
+      showResults();
     }
   });
 
   // Exchange pseudos
   sendData({ type: 'pseudo', pseudo: myPseudo });
 
-  // Host generates seed and starts countdown
-  if(isHost) {
-    gameSeed = Date.now();
-    sendData({ type: 'seed', seed: gameSeed });
-    startCountdown();
-  }
-  // Joiner waits for seed via onData
+  // Both sides send 'ready' — host waits for joiner's ready before sending seed
+  // Small delay to ensure both listeners are set up
+  setTimeout(() => {
+    sendData({ type: 'ready' });
+    // If we're the joiner, the host will receive our ready and start countdown
+    // If we're the host, we wait for joiner's ready (handled in onData)
+  }, 500);
 }
 
 async function startCountdown() {
