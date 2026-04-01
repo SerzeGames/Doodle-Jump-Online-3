@@ -108,6 +108,7 @@ const SND_TRAP = "son/trap.mp3";
 const SND_TRAMPOLINE = "son/trampoline.mp3";
 const HOLE_SRC = "images/hole.png";
 const SND_HOLE = "son/hole.mp3";
+const SND_WIN = "son/win.mp3";
 
 // ══════════════════════════════════════════
 // DOM
@@ -152,6 +153,7 @@ function playDeathSound() { playSound(SND_DEATH, 0.5); }
 function playTrapSound() { playSound(SND_TRAP, 0.6); }
 function playTrampolineSound() { playSound(SND_TRAMPOLINE, 0.5); }
 function playHoleSound() { playSound(SND_HOLE, 0.6); }
+function playWinSound() { playSound(SND_WIN, 0.7); }
 
 // ══════════════════════════════════════════
 // SEEDED RANDOM (for synchronized world gen)
@@ -190,6 +192,7 @@ const HOLE_W = 55, HOLE_H = 55;
 const TRAMPOLINE_INTERVAL_MIN = 1200;
 const TRAMPOLINE_INTERVAL_MAX = 1800;
 const TRAMPOLINE_JUMP = -22;
+const FINISH_LINE_SCORE = 500; // ligne d'arrivée à 500 points
 const PT = { NORMAL:0, MOVING:1, FRAGILE:2, SPRING:3 };
 const PT_COLORS = {
   [PT.NORMAL]:  { top:'#4caf50', body:'#388e3c', shine:'rgba(255,255,255,.25)' },
@@ -224,6 +227,8 @@ let opponentData = { x: W/2, y: H-140, w: PLAYER_W, h: PLAYER_H, facing:1, squas
 let matchActive = false;
 let opponentDead = false;
 let myDead = false;
+let myPoints = 0, opPoints = 0; // points de manches
+let finishReached = false; // a-t-on franchi la ligne d'arrivée
 
 // Background pattern
 bgImg.onload = () => {
@@ -236,6 +241,8 @@ bgImg.onload = () => {
 // ══════════════════════════════════════════
 // PLATFORM GENERATION (seeded)
 // ══════════════════════════════════════════
+let platCounter = 0; // global counter for deterministic generation
+
 function makePlatSeeded(x, y, type) {
   const w = sRandI(PLAT_W_MIN, PLAT_W_MAX);
   return {
@@ -245,21 +252,57 @@ function makePlatSeeded(x, y, type) {
   };
 }
 
+function generatePlatform(scoreApprox) {
+  // Use platCounter-based seed so both players get identical platforms
+  seedRandom(gameSeed * 3 + platCounter * 7919);
+  platCounter++;
+  let highY=Infinity; for(const p of platforms) if(p.y<highY) highY=p.y;
+  if(!isFinite(highY)) highY=player.y-50;
+  const ny=highY-sRandI(GAP_MIN,GAP_MAX);
+  const nx=sRandI(10,W-PLAT_W_MAX-10);
+  let type=PT.NORMAL;
+  const diff=Math.min(scoreApprox/3000,1);
+  const r=sRand();
+  if(r<.05+diff*.05) type=PT.SPRING;
+  else if(r<.25+diff*.08) type=PT.MOVING;
+  const plat = makePlatSeeded(nx,ny,type);
+  if(type===PT.NORMAL && sRand() < 0.07) plat.hasTrampoline = true;
+  return plat;
+}
+
+function generateMonsterOrHole(scoreVal) {
+  // Use score-based seed for deterministic monster/hole generation
+  seedRandom(gameSeed * 5 + Math.floor(scoreVal) * 13);
+  if(sRand() < 0.5) {
+    const my = -MONSTER_H - sRandI(40, 120);
+    let mx = sRandI(30, W - MONSTER_W - 30);
+    monsters.push({ x:mx, y:my, w:MONSTER_W, h:MONSTER_H, alive:true, floatT:sRand()*Math.PI*2 });
+  } else {
+    const hy = -HOLE_H - sRandI(40, 120);
+    const hx = sRandI(30, W - HOLE_W - 30);
+    holes.push({ x:hx, y:hy, w:HOLE_W, h:HOLE_H });
+  }
+}
+
 function init() {
   player = { x:W/2-PLAYER_W/2, y:H-140, w:PLAYER_W, h:PLAYER_H, vx:0, vy:0, facing:1, squash:1 };
   platforms=[]; particles=[]; monsters=[]; holes=[]; projectiles=[]; opProjectiles=[];
-  score=0; cameraY=0; dead=false;
+  score=0; cameraY=0; dead=false; finishReached=false;
   suckedIn=false; suckedInTime=0; suckedInHole=null;
   screenShake=0; nextMonsterScore=MONSTER_START_SCORE;
   stunned=false; stunnedTime=0; shooting=false; shootTimer=0;
   backflipAngle=0; backflipping=false;
-  nextTrampolineScore = sRandI(TRAMPOLINE_INTERVAL_MIN, TRAMPOLINE_INTERVAL_MAX);
+  platCounter=0;
   stopMonsterSound();
 
-  // Seeded platform generation — identical for both players
+  // Seeded initial platform generation — identical for both players
+  seedRandom(gameSeed);
   let cy = H - 50;
   platforms.push(makePlatSeeded(player.x - 20, player.y + player.h + 8, PT.NORMAL));
+  platCounter++;
   for(let i=0; i<PLAT_COUNT; i++){
+    seedRandom(gameSeed * 3 + platCounter * 7919);
+    platCounter++;
     const gap = sRandI(GAP_MIN, GAP_MAX);
     cy -= gap;
     const px = sRandI(10, W - PLAT_W_MAX - 10);
@@ -340,19 +383,19 @@ function update(dt) {
     score += dy * 0.3;
     hud.textContent = Math.floor(score);
 
-    // Spawn monster or hole (altitude-based seed for sync)
+    // Check finish line
+    if(!finishReached && score >= FINISH_LINE_SCORE) {
+      finishReached = true;
+      myPoints++;
+      sendData({ type:'win', score: Math.floor(score) });
+      playWinSound();
+      showResults();
+      return;
+    }
+
+    // Spawn monster or hole
     if(score >= nextMonsterScore) {
-      const monSeed = gameSeed + Math.floor(score * 13.7);
-      seedRandom(monSeed);
-      if(sRand() < 0.5) {
-        const my = -MONSTER_H - sRandI(40, 120);
-        let mx = sRandI(30, W - MONSTER_W - 30);
-        monsters.push({ x:mx, y:my, w:MONSTER_W, h:MONSTER_H, alive:true, floatT:sRand()*Math.PI*2 });
-      } else {
-        const hy = -HOLE_H - sRandI(40, 120);
-        const hx = sRandI(30, W - HOLE_W - 30);
-        holes.push({ x:hx, y:hy, w:HOLE_W, h:HOLE_H });
-      }
+      generateMonsterOrHole(score);
       const progress = Math.min((score - MONSTER_START_SCORE) / MONSTER_RAMP_SCORE, 1);
       const interval = MONSTER_INTERVAL_MAX - (MONSTER_INTERVAL_MAX - MONSTER_INTERVAL_MIN) * progress;
       nextMonsterScore += interval;
@@ -451,7 +494,7 @@ function update(dt) {
     }
     if(m.alive&&!stunned){
       const overlap=player.x+player.w-5>m.x&&player.x+5<m.x+m.w&&player.y+player.h>monY+m.h/3&&player.y<monY+m.h;
-      if(overlap){stunned=true;stunnedTime=0;player.vy=-2;stopMonsterSound();playTrapSound();}
+      if(overlap){stunned=true;stunnedTime=0;player.vy=-2;stopMonsterSound();playTrapSound();sendData({type:'sound',snd:'trap'});}
     }
   }
 
@@ -461,30 +504,15 @@ function update(dt) {
     if(!stunned&&!suckedIn){
       const dx=player.x+player.w/2-(h.x+h.w/2),dy=player.y+player.h/2-(h.y+h.h/2);
       if(Math.sqrt(dx*dx+dy*dy)<(h.w/2+player.w/4)){
-        suckedIn=true;suckedInTime=0;suckedInHole=h;player.vx=0;player.vy=0;stopMonsterSound();playHoleSound();
+        suckedIn=true;suckedInTime=0;suckedInHole=h;player.vx=0;player.vy=0;stopMonsterSound();playHoleSound();sendData({type:'sound',snd:'hole'});
       }
     }
   }
 
-  // New platforms (altitude-based deterministic generation)
+  // New platforms (counter-based deterministic generation)
   for(let i=platforms.length-1;i>=0;i--) if(platforms[i].y>H+60) platforms.splice(i,1);
   while(platforms.length < PLAT_COUNT) {
-    let highY=Infinity; for(const p of platforms) if(p.y<highY) highY=p.y;
-    if(!isFinite(highY)) highY=player.y-50;
-    // Use altitude-based seed for each new platform so both players get the same result
-    const altSeed = gameSeed + Math.floor(Math.abs(highY + cameraY) * 7.3);
-    seedRandom(altSeed);
-    const ny=highY-sRandI(GAP_MIN,GAP_MAX);
-    const nx=sRandI(10,W-PLAT_W_MAX-10);
-    let type=PT.NORMAL;
-    const diff=Math.min(score/3000,1);
-    const r=sRand();
-    if(r<.05+diff*.05) type=PT.SPRING;
-    else if(r<.25+diff*.08) type=PT.MOVING;
-    const plat = makePlatSeeded(nx,ny,type);
-    // Deterministic trampoline placement
-    if(type===PT.NORMAL && sRand() < 0.07) plat.hasTrampoline = true;
-    platforms.push(plat);
+    platforms.push(generatePlatform(score));
   }
 
   // Particles
@@ -503,7 +531,7 @@ function spawnParticles(x,y,color,count=6){for(let i=0;i<count;i++)particles.pus
 function onDeath() {
   dead = true; running = false; myDead = true;
   sendData({ type:'dead', score: Math.floor(score) });
-  // Show results immediately
+  sendData({ type:'sound', snd:'death' });
   showResults();
 }
 
@@ -520,6 +548,31 @@ function render() {
   const grd=ctx.createLinearGradient(0,0,0,H);
   grd.addColorStop(0,'rgba(200,230,255,.12)');grd.addColorStop(1,'rgba(255,245,220,.08)');
   ctx.fillStyle=grd;ctx.fillRect(0,0,W,H);
+
+  // Finish line — draw at the Y position corresponding to FINISH_LINE_SCORE
+  // The finish line is at a fixed world altitude; convert to screen Y
+  const finishWorldY = -(FINISH_LINE_SCORE / 0.3); // approximate world Y from score
+  const finishScreenY = finishWorldY + cameraY + H; // rough screen mapping
+  // Better approach: track it based on cameraY
+  const finishY = H - (FINISH_LINE_SCORE / 0.3) + cameraY;
+  if(finishY > -20 && finishY < H + 20) {
+    ctx.save();
+    // Dashed red/white line
+    ctx.strokeStyle = '#ff0000';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([12, 8]);
+    ctx.beginPath();
+    ctx.moveTo(0, finishY);
+    ctx.lineTo(W, finishY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Label
+    ctx.fillStyle = '#ff0000';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('🏁 ARRIVÉE 🏁', W/2, finishY - 8);
+    ctx.restore();
+  }
 
   // Platforms
   for(const p of platforms){
@@ -693,10 +746,24 @@ function onData(data) {
     opponentDead = true;
     opponentData.dead = true;
     opponentData.score = data.score;
-    if(!myDead) {
-      // We're still alive, we win! Show results
+    if(!myDead && !finishReached) {
+      // Opponent died, we're still alive — show results
       showResults();
     }
+  }
+  else if(data.type === 'win') {
+    // Opponent reached finish line — they win this round
+    opponentData.score = data.score;
+    opPoints++;
+    playWinSound();
+    if(!finishReached) showResults();
+  }
+  else if(data.type === 'sound') {
+    // Play opponent's sound events so we hear them
+    if(data.snd === 'death') playDeathSound();
+    else if(data.snd === 'trap') playTrapSound();
+    else if(data.snd === 'hole') playHoleSound();
+    else if(data.snd === 'win') playWinSound();
   }
   else if(data.type === 'pseudo') {
     opPseudo = data.pseudo;
@@ -736,6 +803,7 @@ function showScreen(id) {
 
 function startSearch() {
   initAudio();
+  tryEnableGyro(); // Must be called from user gesture for iOS permission
   myPseudo = document.getElementById('pseudoInput').value.trim() || 'Joueur';
   document.getElementById('lobbyStatus').textContent = 'Connexion...';
   document.getElementById('btnSearch').disabled = true;
@@ -873,6 +941,7 @@ function startMatch() {
   matchActive = true;
   opponentDead = false;
   myDead = false;
+  finishReached = false;
   opponentData = { x:W/2, y:H-140, w:PLAYER_W, h:PLAYER_H, facing:1, squash:1, score:0, cameraY:0, dead:false, shooting:false, backflipping:false, backflipAngle:0 };
   init();
   running = true;
@@ -888,24 +957,31 @@ function showResults() {
   matchActive = false;
   const myScore = Math.floor(score);
   const opScore = Math.floor(opponentData.score);
-  // If opponent hasn't died yet, we lost — opponent score is at least ours
-  const won = myDead && !opponentDead ? false : (opponentDead && !myDead ? true : myScore >= opScore);
+
+  // Determine winner: finish line reached = win, death = lose
+  let won;
+  if(finishReached) won = true;
+  else if(myDead) won = false;
+  else if(opponentDead) won = true;
+  else won = myScore >= opScore;
+
+  // If we won and didn't already count the point from finish line
+  if(won && !finishReached) myPoints++;
+  // If opponent won (they died or we have more, but they reached finish — handled in onData)
 
   const titleEl = document.getElementById('resultTitle');
   titleEl.textContent = won ? 'Vous gagnez !' : 'Vous avez perdu !';
   titleEl.className = 'result-title ' + (won ? 'win' : 'lose');
 
   document.getElementById('resultMyName').textContent = myPseudo;
-  document.getElementById('resultMyScore').textContent = myScore;
+  document.getElementById('resultMyScore').textContent = myPoints;
   document.getElementById('resultOpName').textContent = opPseudo;
-  document.getElementById('resultOpScore').textContent = opScore;
+  document.getElementById('resultOpScore').textContent = opPoints;
 
   // Slide-up animation
   const rs = document.getElementById('resultScreen');
-  // Hide all other overlays
   ['lobbyScreen','waitingScreen','getReadyScreen','goScreen'].forEach(s => document.getElementById(s).classList.add('hidden'));
   rs.classList.remove('hidden');
-  // Force reflow then add visible class for animation
   rs.offsetHeight;
   rs.classList.add('visible');
 }
@@ -936,24 +1012,29 @@ canvas.addEventListener('mousedown', e => {
 let isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 let gyroEnabled = false;
 let gyroGamma = 0;
-let gyroRequested = false;
+let sensorsListening = false;
 let moveTouchId = null;
 
 function tryEnableGyro() {
-  if(gyroRequested || !isMobile) return;
-  gyroRequested = true;
+  if(!isMobile) return;
+  // iOS requires permission from user gesture
   if(typeof DeviceOrientationEvent !== 'undefined' &&
      typeof DeviceOrientationEvent.requestPermission === 'function') {
     DeviceOrientationEvent.requestPermission().then(r => {
-      if(r === 'granted') listenSensors();
+      if(r === 'granted' && !sensorsListening) listenSensors();
     }).catch(()=>{});
     return;
   }
-  listenSensors();
+  // Android / other — just start listening (idempotent)
+  if(!sensorsListening) listenSensors();
 }
 
 function listenSensors() {
+  if(sensorsListening) return;
+  sensorsListening = true;
   let source = '';
+
+  // Classic deviceorientation
   window.addEventListener('deviceorientation', e => {
     if(e.gamma === null) return;
     gyroEnabled = true; source = 'orientation';
@@ -962,6 +1043,8 @@ function listenSensors() {
     else if(orient === -90 || orient === 270) gyroGamma = e.beta;
     else gyroGamma = e.gamma;
   });
+
+  // Accelerometer API fallback
   setTimeout(() => {
     if(source) return;
     try {
@@ -976,6 +1059,8 @@ function listenSensors() {
       }
     } catch(e) {}
   }, 500);
+
+  // devicemotion fallback
   setTimeout(() => {
     if(source) return;
     window.addEventListener('devicemotion', e => {
@@ -1030,7 +1115,7 @@ canvas.addEventListener('touchcancel', e => {
   moveTouchId=null;keys.l=false;keys.r=false;
 }, {passive:false});
 
-if(isMobile) { try { tryEnableGyro(); } catch(e) {} }
+// Gyro will be enabled on first user gesture (button click or touch)
 
 function fireProjectile(targetX,targetY) {
   const startX=player.x+player.w/2, startY=player.y;
@@ -1052,6 +1137,7 @@ function fireProjectile(targetX,targetY) {
 // ══════════════════════════════════════════
 document.getElementById('btnSearch').addEventListener('click', startSearch);
 document.getElementById('btnPlayAgain').addEventListener('click', () => {
+  tryEnableGyro();
   if(conn && conn.open) {
     gameSeed = Date.now();
     sendData({ type:'restart', seed: gameSeed });
